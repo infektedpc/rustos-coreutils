@@ -55,6 +55,13 @@
 //!   `-ENOSPC` means the 8 MiB disk partition is full. A short
 //!   write (kernel wrote fewer bytes than asked) is an error
 //!   line, not silent success.
+//! * `rect <x> <y> <w> <h> <color>` (Desktop Phase 2): submit a
+//!   solid-colour surface to the compositor through the kernel
+//!   relay pool and print its id (`rect: surface 1 (200x150 at
+//!   100,100)`). The surface appears on screen. Colours are names
+//!   (`red`, `green`, `blue`, `yellow`, `cyan`, `magenta`,
+//!   `orange`, `purple`, `white`, `black`, `gray`) or `#rrggbb`
+//!   hex. Rects are 1..=256 per side (the pool's cap).
 //! * `ping [ip]` (Phase 7): one ICMP echo request to `ip` (a
 //!   dotted-quad, default `10.0.2.2` — the QEMU gateway) and
 //!   print the round-trip time. Under the default QEMU user
@@ -63,17 +70,28 @@
 //!   or "timed out" (no echo reply) — that is the network, not
 //!   the kernel (see `rustos-kernel`'s net module docs). A bad
 //!   address prints the usage line.
+//! * `input [count]` (Desktop Phase 1): poll `input_poll`
+//!   (syscall 1005) and print one line per queued virtio-input
+//!   event (see [`format_input_event`]), for at most `count`
+//!   events (default 10, clamped to 1..=64) or 2 s by the
+//!   `uptime` clock, whichever comes first — then it returns to
+//!   the prompt on its own. A dead `uptime` cannot hang it
+//!   forever either: [`INPUT_MAX_EMPTY_POLLS`] consecutive empty
+//!   polls end the capture too. Unknown event types print as-is;
+//!   no input device prints `input: ENOSYS (38)` and returns.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
 use alloc::{
+    format,
     string::{String, ToString},
     vec::Vec,
 };
 use rustos_libc::{
-    uprintln, Error, Syscalls, FD_STDOUT, O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY,
+    uprintln, Error, InputEvent, Syscalls, FD_STDOUT, INPUT_KIND_KEYBOARD, INPUT_KIND_MOUSE,
+    MAX_SURFACE_H, MAX_SURFACE_W, O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY,
 };
 
 /// The system version `uname` reports (matches the seed
@@ -245,6 +263,285 @@ pub fn ping(sys: &mut Syscalls, target: Option<&str>) {
             uprintln!(sys, "ping: {}: timed out (no ICMP reply)", target)
         }
         Err(e) => uprintln!(sys, "ping: {}: {}", target, e),
+    }
+}
+
+/// Events printed per `input` run when the shell got no count.
+pub const INPUT_DEFAULT_COUNT: usize = 10;
+/// Most events one `input` run ever prints (a larger count
+/// argument is clamped to this).
+pub const INPUT_MAX_COUNT: usize = 64;
+/// The `input` capture window, in milliseconds of `uptime`.
+pub const INPUT_TIMEOUT_MS: u64 = 2000;
+/// Consecutive empty `input_poll`s that end an `input` capture
+/// on their own: the tripwire for a dead `uptime` clock (the
+/// deadline above is the real bound on a live system — each
+/// empty poll yields, so this many empty polls is far longer
+/// than the window on the box).
+pub const INPUT_MAX_EMPTY_POLLS: u32 = 10_000;
+
+/// The `kind` tag of an [`InputEvent`] as a word for the
+/// diagnostic line: `keyboard`, `mouse`, or `unknown`.
+fn input_kind_word(kind: u16) -> &'static str {
+    match kind {
+        INPUT_KIND_KEYBOARD => "keyboard",
+        INPUT_KIND_MOUSE => "mouse",
+        _ => "unknown",
+    }
+}
+
+/// The action word for an `EV_KEY` value: 0 release, 1 press,
+/// 2 autorepeat — anything else prints as `value <n>`.
+fn key_action_word(value: i32) -> String {
+    match value {
+        0 => "release".to_string(),
+        1 => "press".to_string(),
+        2 => "repeat".to_string(),
+        v => format!("value {}", v),
+    }
+}
+
+/// One queued input event as one diagnostic line (pure —
+/// host-tested with events built by hand, since the host mock
+/// cannot deliver distinct events through `input_poll`):
+///
+/// * `input: keyboard key 30 press` — an `EV_KEY` key code
+///   below `BTN_MISC` (0x100), value 1 press / 0 release /
+///   2 autorepeat.
+/// * `input: mouse btn 272 press` — an `EV_KEY` code at or
+///   above `BTN_MISC`: a mouse (or tablet) button.
+/// * `input: mouse rel 0 -5` — an `EV_REL` axis delta.
+/// * `input: mouse abs 0 512` — an `EV_ABS` axis position.
+/// * `input: syn report` — an `EV_SYN` / `SYN_REPORT` (code 0),
+///   the end of one report batch; other `EV_SYN` codes print
+///   as `input: syn <code>`.
+/// * `input: unknown kind 0 type 17 code 0 value 0` — any other
+///   event type (LED, MSC, …) or kind, printed as-is: the
+///   kernel passes unrecognized events through, and the
+///   diagnostic does the same instead of crashing or hanging.
+pub fn format_input_event(ev: &InputEvent) -> String {
+    match ev.ev_type {
+        // EV_SYN.
+        0 => {
+            if ev.code == 0 {
+                "input: syn report".to_string()
+            } else {
+                format!("input: syn {}", ev.code)
+            }
+        }
+        // EV_KEY: a key below BTN_MISC, a button at/above it.
+        1 => {
+            let action = key_action_word(ev.value);
+            if ev.code >= 0x100 {
+                format!("input: {} btn {} {}", input_kind_word(ev.kind), ev.code, action)
+            } else {
+                format!("input: {} key {} {}", input_kind_word(ev.kind), ev.code, action)
+            }
+        }
+        // EV_REL: a relative axis delta.
+        2 => format!(
+            "input: {} rel {} {}",
+            input_kind_word(ev.kind),
+            ev.code,
+            ev.value
+        ),
+        // EV_ABS: an absolute axis position.
+        3 => format!(
+            "input: {} abs {} {}",
+            input_kind_word(ev.kind),
+            ev.code,
+            ev.value
+        ),
+        _ => format!(
+            "input: unknown kind {} type {} code {} value {}",
+            ev.kind, ev.ev_type, ev.code, ev.value
+        ),
+    }
+}
+
+/// `input [count]` (Desktop Phase 1): poll `input_poll` and
+/// print one line per queued event (see [`format_input_event`]),
+/// then return to the prompt on its own — after `count` events
+/// (`None` for the default 10; a count argument is parsed here
+/// and clamped to 1..=[`INPUT_MAX_COUNT`], an unparsable one
+/// prints the usage line), after [`INPUT_TIMEOUT_MS`] of
+/// `uptime`, or after [`INPUT_MAX_EMPTY_POLLS`] consecutive
+/// empty polls. Empty polls yield, so other tasks run while the
+/// capture waits. A poll error (no input device is `ENOSYS` on
+/// x86) prints `input: <error>` and returns at once — no done
+/// line in that case, the error line is the terminator.
+pub fn input(sys: &mut Syscalls, count: Option<&str>) {
+    let max_events = match count {
+        None => INPUT_DEFAULT_COUNT,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) => n.clamp(1, INPUT_MAX_COUNT),
+            Err(_) => {
+                uprintln!(sys, "usage: input [count] (1..=64, default 10)");
+                return;
+            }
+        },
+    };
+    let start = sys.uptime().unwrap_or(0);
+    let deadline = start.saturating_add(INPUT_TIMEOUT_MS);
+    let mut seen = 0usize;
+    let mut empty = 0u32;
+    loop {
+        match sys.input_poll() {
+            Ok(Some(ev)) => {
+                uprintln!(sys, "{}", format_input_event(&ev));
+                seen += 1;
+                empty = 0;
+                if seen >= max_events {
+                    break;
+                }
+            }
+            Ok(None) => {
+                empty += 1;
+                if empty >= INPUT_MAX_EMPTY_POLLS {
+                    break;
+                }
+                if sys.uptime().unwrap_or(0) >= deadline {
+                    break;
+                }
+                let _ = sys.yield_now();
+            }
+            Err(e) => {
+                uprintln!(sys, "input: {}", e);
+                return;
+            }
+        }
+    }
+    uprintln!(
+        sys,
+        "input: done ({} event{})",
+        seen,
+        if seen == 1 { "" } else { "s" }
+    );
+}
+
+/// The `rect` builtin's pixel scratch (Desktop Phase 2): one
+/// max-size surface (256x256 Bgr words). The shell heap is 64 KiB;
+/// a 200x150 rect alone is 120 KiB of pixels, and a max-size one
+/// is 256 KiB — so the pixels live here, in the shell's BSS, not
+/// on the heap. Single-threaded shell task; the lock only guards
+/// parallel host tests (two `rect` calls racing the same static
+/// would interleave their fills).
+static RECT_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static mut RECT_PIXELS: [u32; (MAX_SURFACE_W * MAX_SURFACE_H) as usize] =
+    [0; (MAX_SURFACE_W * MAX_SURFACE_H) as usize];
+
+/// Parse a colour for `rect`: a name (`red`, `green`, `blue`,
+/// `yellow`, `cyan`, `magenta`, `orange`, `purple`, `white`,
+/// `black`, `gray`/`grey`) or `#rrggbb` hex. Case-insensitive.
+/// Returns the (r, g, b) triple, or `None` for an unknown colour.
+pub fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
+    match s.to_ascii_lowercase().as_str() {
+        "black" => Some((0, 0, 0)),
+        "white" => Some((255, 255, 255)),
+        "red" => Some((255, 0, 0)),
+        "green" => Some((0, 255, 0)),
+        "blue" => Some((0, 0, 255)),
+        "yellow" => Some((255, 255, 0)),
+        "cyan" => Some((0, 255, 255)),
+        "magenta" => Some((255, 0, 255)),
+        "orange" => Some((255, 165, 0)),
+        "purple" => Some((128, 0, 128)),
+        "gray" | "grey" => Some((128, 128, 128)),
+        _ => {
+            // `#rrggbb`: exactly 7 chars, hex digits after the `#`.
+            let hex = s.strip_prefix('#')?;
+            if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b))
+        }
+    }
+}
+
+/// Pack an (r, g, b) triple into one Bgr pixel word (the
+/// framebuffer's format — blue in the low byte, red in the third),
+/// the same packing the compositor uses.
+const fn pack_bgr(color: (u8, u8, u8)) -> u32 {
+    (color.2 as u32) | ((color.1 as u32) << 8) | ((color.0 as u32) << 16)
+}
+
+/// `rect <x> <y> <w> <h> <color>` (Desktop Phase 2): submit a
+/// solid-colour surface to the compositor through the kernel relay
+/// pool (`surface_submit`, id 0 = allocate) and print its id:
+///
+/// ```text
+/// rustos> rect 100 100 200 150 red
+/// rect: surface 1 (200x150 at 100,100)
+/// ```
+///
+/// The surface appears on screen (the compositor composites it
+/// over the background). `args` is the five words after `rect`
+/// (the shell splits them). A bad argument count, a non-number, a
+/// zero or oversize rect (1..=256 per side — the pool's cap), or
+/// an unknown colour prints the usage / error line and submits
+/// nothing. A submit failure (no compositor running yet is
+/// `-ENOSPC` only when the pool is full — the pool itself does not
+/// need a compositor) prints `rect: <error>`. The surface's z is
+/// 0 (the compositor draws client surfaces over its own test
+/// rectangles, in z order among themselves).
+pub fn rect(sys: &mut Syscalls, args: &[&str]) {
+    if args.len() != 5 {
+        uprintln!(sys, "usage: rect <x> <y> <w> <h> <color>");
+        return;
+    }
+    let parse = |s: &str| s.parse::<u32>();
+    let (x, y, w, h) = match (parse(args[0]), parse(args[1]), parse(args[2]), parse(args[3])) {
+        (Ok(x), Ok(y), Ok(w), Ok(h)) => (x, y, w, h),
+        _ => {
+            uprintln!(sys, "usage: rect <x> <y> <w> <h> <color>");
+            return;
+        }
+    };
+    if w == 0 || h == 0 || w > MAX_SURFACE_W || h > MAX_SURFACE_H {
+        uprintln!(sys, "rect: size out of range (1..=256 per side)");
+        return;
+    }
+    let Some(color) = parse_color(args[4]) else {
+        uprintln!(sys, "rect: unknown color '{}'", args[4]);
+        return;
+    };
+    // Fill the static scratch with the solid colour, then submit
+    // it — the lock guards the static across the fill + submit
+    // (the submit reads the scratch through the syscall).
+    while RECT_LOCK
+        .compare_exchange(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let result = {
+        // SAFETY: the lock is held, so no other caller touches the
+        // static; single-threaded shell task, so nothing else can
+        // observe it mid-fill either.
+        let pixels = unsafe { &mut *core::ptr::addr_of_mut!(RECT_PIXELS) };
+        let word = pack_bgr(color);
+        pixels[..(w * h) as usize].fill(word);
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                pixels.as_ptr() as *const u8,
+                (w * h * 4) as usize,
+            )
+        };
+        sys.surface_submit(0, x, y, w, h, 0, bytes)
+    };
+    RECT_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    match result {
+        Ok(id) => uprintln!(sys, "rect: surface {} ({}x{} at {},{})", id, w, h, x, y),
+        Err(e) => uprintln!(sys, "rect: {}", e),
     }
 }
 
@@ -565,5 +862,378 @@ mod tests {
             }
             assert_eq!(output(&m), line);
         }
+    }
+
+    #[test]
+    fn format_input_event_covers_every_shape() {
+        // The documented line format, one shape per case —
+        // pure, so events are built by hand here (the host
+        // mock cannot deliver distinct events through
+        // `input_poll`: a scripted `1` only ever yields the
+        // zero event, so the poll loop below is tested through
+        // a scripted backend instead).
+        use rustos_libc::{INPUT_KIND_KEYBOARD, INPUT_KIND_MOUSE, INPUT_KIND_UNKNOWN};
+        // EV_KEY, keyboard: press / release / autorepeat.
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_KEYBOARD, 1, 30, 1)),
+            "input: keyboard key 30 press"
+        );
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_KEYBOARD, 1, 30, 0)),
+            "input: keyboard key 30 release"
+        );
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_KEYBOARD, 1, 30, 2)),
+            "input: keyboard key 30 repeat"
+        );
+        // EV_KEY with an out-of-range value prints the value.
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_KEYBOARD, 1, 30, 3)),
+            "input: keyboard key 30 value 3"
+        );
+        // EV_KEY at/above BTN_MISC is a button, not a key.
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_MOUSE, 1, 272, 1)),
+            "input: mouse btn 272 press"
+        );
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_MOUSE, 1, 273, 0)),
+            "input: mouse btn 273 release"
+        );
+        // EV_REL / EV_ABS carry the signed value verbatim.
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_MOUSE, 2, 0, -5)),
+            "input: mouse rel 0 -5"
+        );
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_MOUSE, 2, 8, -1)),
+            "input: mouse rel 8 -1"
+        );
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_MOUSE, 3, 0, 512)),
+            "input: mouse abs 0 512"
+        );
+        // EV_SYN report, and a non-report SYN code.
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_UNKNOWN, 0, 0, 0)),
+            "input: syn report"
+        );
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_UNKNOWN, 0, 3, 0)),
+            "input: syn 3"
+        );
+        // Anything else prints as-is, never crashes: an LED
+        // event, an MSC event, and a wholly unknown kind.
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_KEYBOARD, 17, 1, 1)),
+            "input: unknown kind 1 type 17 code 1 value 1"
+        );
+        assert_eq!(
+            format_input_event(&InputEvent::new(INPUT_KIND_MOUSE, 4, 4, 458792)),
+            "input: unknown kind 2 type 4 code 4 value 458792"
+        );
+        assert_eq!(
+            format_input_event(&InputEvent::new(9, 99, 7, -3)),
+            "input: unknown kind 9 type 99 code 7 value -3"
+        );
+        // The zero event (what a scripted mock `1` delivers)
+        // is a SYN report, not a crash.
+        assert_eq!(
+            format_input_event(&InputEvent::default()),
+            "input: syn report"
+        );
+    }
+
+    /// One scripted `input_poll` step for the backend below.
+    #[derive(Clone, Debug)]
+    enum PollStep {
+        /// Deliver this event (return 1, bytes in the buffer).
+        Event(InputEvent),
+        /// The queue is empty (`-EAGAIN`).
+        Empty,
+        /// The poll fails with this (negative) errno.
+        Error(i64),
+    }
+
+    /// A backend that scripts `input_poll` properly (the plain
+    /// mock cannot deliver distinct events — see the formatter
+    /// test): `SYS_INPUT_POLL` pops the next [`PollStep`], or
+    /// `-EAGAIN` once the script runs out; `SYS_UPTIME`
+    /// advances 250 ms per call, so the 2 s deadline is hit
+    /// after eight empty polls; writes are captured; yields
+    /// are counted; everything else returns `default_return`.
+    struct ScriptedBackend {
+        polls: std::collections::VecDeque<PollStep>,
+        pub output: Vec<u8>,
+        pub yields: usize,
+        pub uptime_ms: u64,
+        default_return: i64,
+    }
+
+    impl ScriptedBackend {
+        fn new(polls: Vec<PollStep>) -> Self {
+            Self {
+                polls: polls.into(),
+                output: Vec::new(),
+                yields: 0,
+                uptime_ms: 0,
+                default_return: 4096,
+            }
+        }
+    }
+
+    impl rustos_libc::SyscallBackend for ScriptedBackend {
+        fn syscall(&mut self, number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+            use rustos_libc::{FD_STDERR, SYS_INPUT_POLL, SYS_UPTIME, SYS_WRITE, SYS_YIELD};
+            match number {
+                SYS_WRITE if a0 == FD_STDOUT || a0 == FD_STDERR => {
+                    let n = (a2 as usize).min(4096);
+                    let bytes = unsafe { core::slice::from_raw_parts(a1 as *const u8, n) };
+                    self.output.extend_from_slice(bytes);
+                    n as i64
+                }
+                SYS_INPUT_POLL => match self.polls.pop_front() {
+                    Some(PollStep::Event(ev)) => {
+                        // input_poll(buf, len): the buffer is a0,
+                        // the length a1 — NOT the read(fd, buf,
+                        // len) shape, where the buffer is a1.
+                        // (Writing to a1 here segfaulted: a1 is
+                        // the length 12, not a pointer.)
+                        let bytes = ev.to_bytes();
+                        let n = (a1 as usize).min(bytes.len());
+                        let buf = unsafe {
+                            core::slice::from_raw_parts_mut(a0 as *mut u8, n)
+                        };
+                        buf.copy_from_slice(&bytes[..n]);
+                        1
+                    }
+                    Some(PollStep::Empty) | None => -11,
+                    Some(PollStep::Error(e)) => e,
+                },
+                SYS_UPTIME => {
+                    let now = self.uptime_ms;
+                    self.uptime_ms += 250;
+                    now as i64
+                }
+                SYS_YIELD => {
+                    self.yields += 1;
+                    0
+                }
+                _ => self.default_return,
+            }
+        }
+    }
+
+    fn run_input(polls: Vec<PollStep>, count: Option<&str>) -> (ScriptedBackend, String) {
+        let mut backend = ScriptedBackend::new(polls);
+        {
+            let mut sys = Syscalls::new(&mut backend);
+            input(&mut sys, count);
+        }
+        let out = String::from_utf8_lossy(&backend.output).into_owned();
+        (backend, out)
+    }
+
+    #[test]
+    fn input_prints_queued_events_then_times_out() {
+        use rustos_libc::{INPUT_KIND_KEYBOARD, INPUT_KIND_MOUSE};
+        // Three events, with empty polls between them (an
+        // empty queue mid-capture is skipped, not fatal), then
+        // an empty queue: the capture prints all three, yields
+        // while waiting, and ends on the uptime deadline —
+        // returning to the prompt on its own with the done line.
+        let (backend, out) = run_input(
+            vec![
+                PollStep::Empty,
+                PollStep::Event(InputEvent::new(INPUT_KIND_KEYBOARD, 1, 30, 1)),
+                PollStep::Empty,
+                PollStep::Event(InputEvent::new(INPUT_KIND_MOUSE, 2, 0, -5)),
+                PollStep::Event(InputEvent::new(INPUT_KIND_MOUSE, 1, 272, 1)),
+            ],
+            None,
+        );
+        assert_eq!(
+            out,
+            "input: keyboard key 30 press\ninput: mouse rel 0 -5\ninput: mouse btn 272 press\ninput: done (3 events)\n",
+            "output: {out}"
+        );
+        assert!(backend.yields > 0);
+    }
+
+    #[test]
+    fn input_count_argument_caps_the_capture() {
+        use rustos_libc::{INPUT_KIND_KEYBOARD, INPUT_KIND_MOUSE};
+        // `input 2` stops after two events even though a third
+        // is queued — and never waits for the deadline (no
+        // yields at all: it never polled an empty queue).
+        let (backend, out) = run_input(
+            vec![
+                PollStep::Event(InputEvent::new(INPUT_KIND_KEYBOARD, 1, 30, 1)),
+                PollStep::Event(InputEvent::new(INPUT_KIND_MOUSE, 2, 0, -5)),
+                PollStep::Event(InputEvent::new(INPUT_KIND_MOUSE, 1, 272, 1)),
+            ],
+            Some("2"),
+        );
+        assert_eq!(
+            out,
+            "input: keyboard key 30 press\ninput: mouse rel 0 -5\ninput: done (2 events)\n",
+            "output: {out}"
+        );
+        assert_eq!(backend.yields, 0);
+    }
+
+    #[test]
+    fn input_default_count_is_ten_and_large_counts_clamp() {
+        use rustos_libc::INPUT_KIND_KEYBOARD;
+        // Twelve events queued, no argument: the default 10
+        // stop the capture; the last two are never printed.
+        let polls: Vec<PollStep> = (0..12)
+            .map(|i| PollStep::Event(InputEvent::new(INPUT_KIND_KEYBOARD, 1, 30 + i, 1)))
+            .collect();
+        let (_, out) = run_input(polls, None);
+        assert!(out.contains("input: keyboard key 39 press\n"), "output: {out}");
+        assert!(!out.contains("key 40 press"), "output: {out}");
+        assert!(out.contains("input: done (10 events)\n"), "output: {out}");
+        // `input 100` clamps to 64: twelve events print, then
+        // the deadline ends it (no 13th event exists).
+        let polls: Vec<PollStep> = (0..12)
+            .map(|i| PollStep::Event(InputEvent::new(INPUT_KIND_KEYBOARD, 1, 30 + i, 1)))
+            .collect();
+        let (_, out) = run_input(polls, Some("100"));
+        assert!(out.contains("input: done (12 events)\n"), "output: {out}");
+    }
+
+    #[test]
+    fn input_empty_queue_times_out_with_zero_events() {
+        // Nothing ever queued: the capture waits out the 2 s
+        // window (eight 250 ms uptime steps) and reports zero.
+        let (_, out) = run_input(vec![], None);
+        assert_eq!(out, "input: done (0 events)\n", "output: {out}");
+    }
+
+    #[test]
+    fn input_bad_count_prints_usage_and_never_polls() {
+        let (backend, out) = run_input(vec![], Some("abc"));
+        assert_eq!(out, "usage: input [count] (1..=64, default 10)\n", "output: {out}");
+        assert_eq!(backend.yields, 0);
+    }
+
+    #[test]
+    fn input_poll_error_prints_the_error_and_returns() {
+        // No input device (`-ENOSYS`, the x86 answer): the
+        // error line is the whole output — no done line, no
+        // hang, no yield.
+        let (backend, out) = run_input(vec![PollStep::Error(-38)], None);
+        assert_eq!(out, "input: ENOSYS (38)\n", "output: {out}");
+        assert_eq!(backend.yields, 0);
+    }
+
+    #[test]
+    fn input_unknown_events_print_as_is() {
+        use rustos_libc::INPUT_KIND_MOUSE;
+        let (_, out) = run_input(
+            vec![PollStep::Event(InputEvent::new(INPUT_KIND_MOUSE, 4, 4, 458792))],
+            Some("1"),
+        );
+        assert_eq!(
+            out,
+            "input: unknown kind 2 type 4 code 4 value 458792\ninput: done (1 event)\n",
+            "output: {out}"
+        );
+    }
+
+    #[test]
+    fn parse_color_names_and_hex() {
+        assert_eq!(parse_color("red"), Some((255, 0, 0)));
+        assert_eq!(parse_color("RED"), Some((255, 0, 0)));
+        assert_eq!(parse_color("green"), Some((0, 255, 0)));
+        assert_eq!(parse_color("blue"), Some((0, 0, 255)));
+        assert_eq!(parse_color("yellow"), Some((255, 255, 0)));
+        assert_eq!(parse_color("cyan"), Some((0, 255, 255)));
+        assert_eq!(parse_color("magenta"), Some((255, 0, 255)));
+        assert_eq!(parse_color("orange"), Some((255, 165, 0)));
+        assert_eq!(parse_color("purple"), Some((128, 0, 128)));
+        assert_eq!(parse_color("white"), Some((255, 255, 255)));
+        assert_eq!(parse_color("black"), Some((0, 0, 0)));
+        assert_eq!(parse_color("gray"), Some((128, 128, 128)));
+        assert_eq!(parse_color("grey"), Some((128, 128, 128)));
+        assert_eq!(parse_color("#C0392B"), Some((0xC0, 0x39, 0x2B)));
+        assert_eq!(parse_color("#c0392b"), Some((0xC0, 0x39, 0x2B)));
+        assert_eq!(parse_color("#000000"), Some((0, 0, 0)));
+        assert_eq!(parse_color("pink"), None);
+        assert_eq!(parse_color("#12345"), None);
+        assert_eq!(parse_color("#1234567"), None);
+        assert_eq!(parse_color("#zzzzzz"), None);
+        assert_eq!(parse_color("123456"), None);
+        assert_eq!(parse_color(""), None);
+    }
+
+    #[test]
+    fn rect_submits_a_solid_surface_and_prints_its_id() {
+        // Desktop Phase 2: `rect 100 100 200 150 red` traps once
+        // (surface_submit, id 0 = allocate, packed geometry, a
+        // non-null pixel buffer) and prints the id the kernel
+        // returns — the mock's default return is the id here.
+        use rustos_libc::{syscall::pack_surface_geom, SYS_SURFACE_SUBMIT};
+        let mut m = mock();
+        m.push_return(1);
+        let mut sys = Syscalls::new(&mut m);
+        rect(&mut sys, &["100", "100", "200", "150", "red"]);
+        drop(sys);
+        assert_eq!(output(&m), "rect: surface 1 (200x150 at 100,100)\n", "output");
+        assert_eq!(m.calls.len(), 2, "one submit trap + one write");
+        let call = &m.calls[0];
+        assert_eq!(call.number, SYS_SURFACE_SUBMIT);
+        assert_eq!(call.a0, 0, "id 0 allocates");
+        assert_eq!(call.a1, pack_surface_geom(100, 100, 200, 150, 0));
+        assert_ne!(call.a2, 0, "a pixel buffer pointer");
+    }
+
+    #[test]
+    fn rect_rejects_bad_args_without_trapping() {
+        // Wrong count, non-numbers, zero / oversize rects, and
+        // unknown colours all print a usage or error line and
+        // never reach the kernel.
+        use rustos_libc::SYS_SURFACE_SUBMIT;
+        for args in [
+            vec![],
+            vec!["100", "100", "200"],
+            vec!["100", "100", "200", "150", "red", "extra"],
+            vec!["x", "100", "200", "150", "red"],
+            vec!["100", "100", "0", "150", "red"],
+            vec!["100", "100", "200", "0", "red"],
+            vec!["100", "100", "257", "150", "red"],
+            vec!["100", "100", "200", "257", "red"],
+            vec!["100", "100", "200", "150", "pink"],
+        ] {
+            let mut m = mock();
+            let mut sys = Syscalls::new(&mut m);
+            rect(&mut sys, &args);
+            drop(sys);
+            assert!(
+                !m.calls.iter().any(|c| c.number == SYS_SURFACE_SUBMIT),
+                "args {args:?} must not trap"
+            );
+            assert!(!output(&m).is_empty(), "args {args:?} must print something");
+        }
+        // The max-size rect (256x256) is accepted.
+        let mut m = mock();
+        m.push_return(3);
+        let mut sys = Syscalls::new(&mut m);
+        rect(&mut sys, &["0", "0", "256", "256", "#00ff00"]);
+        drop(sys);
+        assert_eq!(output(&m), "rect: surface 3 (256x256 at 0,0)\n", "output");
+    }
+
+    #[test]
+    fn rect_submit_failure_prints_the_error() {
+        // The pool is full (`-ENOSPC`, the kernel's answer): the
+        // error line is the whole output, no surface id.
+        let mut m = mock();
+        m.push_return(-28);
+        let mut sys = Syscalls::new(&mut m);
+        rect(&mut sys, &["10", "10", "50", "50", "blue"]);
+        drop(sys);
+        assert_eq!(output(&m), "rect: ENOSPC (28)\n", "output");
     }
 }
